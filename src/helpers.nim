@@ -208,3 +208,10 @@ proc diskFlusherTask*() {.thread.} =
       
     except IOError as e:
       echo "[Disk] ERROR - I/O failure: ", e.msg
+
+
+
+
+proc getCount*(): int =
+  ## Atomically retrieves the current record count from the store
+  return store.count.load(moAcquire)

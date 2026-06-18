@@ -54,7 +54,8 @@ proc testConcurrentCreates*() =
   
   sync()
   
-  let finalCount = store.count.load(moAcquire)
+  # Using the exported getter function to avoid visibility errors
+  let finalCount = getCount()
   doAssert finalCount == (concurrency * opsPerThread), 
     "Expected " & $(concurrency * opsPerThread) & " records, got " & $finalCount
   
@@ -133,19 +134,21 @@ proc benchmarkMemoryUsage*() =
   let recordSize = sizeof(Record)
   let lockSize = sizeof(Atomic[int])
   let bytesPerRecord = recordSize + lockSize
-  let totalMemoryKb = (MAX_RECORDS * bytesPerRecord) div 1024
+  
+  # Qualify with 'helpers.' to resolve ambiguity with atomics.store
+  let totalMemoryKb = sizeof(helpers.store) div 1024
   
   echo "  Record Size:     ", bytesPerRecord, " bytes"
   echo "  Total Capacity:  ", totalMemoryKb, " KB"
-  echo "  Max Records:     ", MAX_RECORDS
 
+  
 # ============================================================================
 # TEST SUITE EXECUTION
 # ============================================================================
 
 when isMainModule:
   echo "╔════════════════════════════════════════╗"
-  echo "║   HTTP Nova - Test Suite & Benchmarks  ║"
+  echo "║    HTTP Nova - Test Suite & Benchmarks  ║"
   echo "╚════════════════════════════════════════╝"
   echo ""
   
@@ -166,5 +169,5 @@ when isMainModule:
   echo ""
   
   echo "╔════════════════════════════════════════╗"
-  echo "║   ✓ All Tests & Benchmarks Complete   ║"
+  echo "║    ✓ All Tests & Benchmarks Complete    ║"
   echo "╚════════════════════════════════════════╝"
