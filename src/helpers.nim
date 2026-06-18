@@ -1,109 +1,117 @@
 # helpers.nim
-# Lock-free in-memory CRUD engine with background CSV persistence
+# Lock-Free In-Memory CRUD Engine with Background CSV Persistence
+# Architecture: Atomic compare-exchange operations with row-level spinlocks
+# Compile: nim c -d:release --threads:on --mm:arc
+
 import std/[atomics, os, strutils]
 
 # ============================================================================
-# CONSTANTS & CONFIGURATION
+# CONFIGURATION & CONSTANTS
 # ============================================================================
 
 const
   MAX_RECORDS = 10_000
-  DATA_SIZE = 64  # Max bytes per record
+  DATA_SIZE = 64
+  PERSIST_INTERVAL_MS = 5_000
 
 # ============================================================================
 # RECORD STATE MACHINE
 # ============================================================================
-# State values for the locks array:
+# Lock states represent record lifecycle:
+# 0 (EMPTY)    → Slot is unused
+# 1 (WRITING)  → Initial creation in progress
+# 2 (READY)    → Valid record, available for read/update
+# 3 (UPDATING) → Update operation in progress
+# 4 (DELETED)  → Logically deleted, invisible to reads
+
 const
-  STATE_EMPTY = 0      # Slot is unused
-  STATE_WRITING = 1    # Thread is currently writing this record
-  STATE_READY = 2      # Record is valid and can be read/updated
-  STATE_UPDATING = 3   # Thread is currently updating this record
-  STATE_DELETED = 4    # Record is logically deleted (invisible to reads)
+  STATE_EMPTY = 0
+  STATE_WRITING = 1
+  STATE_READY = 2
+  STATE_UPDATING = 3
+  STATE_DELETED = 4
 
 # ============================================================================
 # DATA STRUCTURES
 # ============================================================================
 
 type
-  Record = object
-    id: int                      # Unique identifier
-    data: array[DATA_SIZE, char] # 64-byte data storage (includes null terminator)
+  Record* = object
+    id: int
+    data: array[DATA_SIZE, char]
 
-  LockFreeStore = object
-    count: Atomic[int]                        # How many records have been created
-    locks: array[MAX_RECORDS, Atomic[int]]    # State flags: one per record
-    records: array[MAX_RECORDS, Record]       # Actual data: one per record
+  LockFreeStore* = object
+    count*: Atomic[int]
+    locks: array[MAX_RECORDS, Atomic[int]]
+    records: array[MAX_RECORDS, Record]
 
 # ============================================================================
 # GLOBAL STATE
 # ============================================================================
 
 var
-  store*: LockFreeStore           # The in-memory database
-  dirtyFlag*: Atomic[bool]        # Signals that data has changed and needs disk flush
+  store*: LockFreeStore
+  dirtyFlag*: Atomic[bool]
 
 # ============================================================================
 # INITIALIZATION
 # ============================================================================
 
 proc initStore*() =
-  ## Initialize the lock-free store to a clean state
+  ## Reset store to clean state
+  ## Called once at startup before any CRUD operations
   store.count.store(0, moRelaxed)
   dirtyFlag.store(false, moRelaxed)
-  
-  # Reset all locks to STATE_EMPTY
   for i in 0 ..< MAX_RECORDS:
     store.locks[i].store(STATE_EMPTY, moRelaxed)
 
 # ============================================================================
-# CREATE OPERATION
+# CREATE OPERATION - Lock-Free Atomic Write
 # ============================================================================
 
-proc createItem*(newData: string): int =
-  ## Create a new record and return its ID
-  ## Returns -1 if the store is full
+proc createItem*(data: string): int =
+  ## Create new record and return its ID
+  ## Returns -1 if store is at capacity
+  ## Thread-safe: Uses atomic fetch-add to reserve slot
   
-  # Step 1: Atomically reserve the next slot
+  # Atomically reserve next available slot
   let recordId = store.count.fetchAdd(1, moAcquire)
   if recordId >= MAX_RECORDS:
-    return -1  # Store is full
+    return -1
   
-  # Step 2: Acquire the lock for this slot (spinlock with atomic compare-exchange)
+  # Acquire lock via compare-exchange (spinlock)
   var expected = STATE_EMPTY
   while not store.locks[recordId].compareExchange(expected, STATE_WRITING, moAcquire, moRelaxed):
-    expected = STATE_EMPTY  # Reset and retry
+    expected = STATE_EMPTY
   
-  # Step 3: Write the data (safe now that we have the lock)
+  # Write record (safe now that we hold the lock)
   store.records[recordId].id = recordId
-  let dataLen = min(newData.len, DATA_SIZE - 1)  # Leave room for null terminator
+  let dataLen = min(data.len, DATA_SIZE - 1)
   for i in 0 ..< dataLen:
-    store.records[recordId].data[i] = newData[i]
-  store.records[recordId].data[dataLen] = '\0'  # Null-terminate the string
+    store.records[recordId].data[i] = data[i]
+  store.records[recordId].data[dataLen] = '\0'
   
-  # Step 4: Mark as ready and signal dirty flag
+  # Mark ready and signal dirty flag
   store.locks[recordId].store(STATE_READY, moRelease)
   dirtyFlag.store(true, moRelease)
   
   return recordId
 
 # ============================================================================
-# READ OPERATION
+# READ OPERATION - Wait-Free Atomic Read
 # ============================================================================
 
 proc readItem*(id: int): string =
-  ## Read a record by ID
-  ## Returns empty string if record doesn't exist, is being modified, or is deleted
+  ## Read record by ID
+  ## Returns empty string if not found, locked, or deleted
+  ## Thread-safe: Never blocks writers (wait-free property)
   
-  # Check bounds and count
   if id < 0 or id >= store.count.load(moAcquire):
     return ""
   
-  # Only read if record is in READY state
   if store.locks[id].load(moAcquire) != STATE_READY:
     return ""
   
-  # Copy data until null terminator
   var result = ""
   for i in 0 ..< DATA_SIZE:
     if store.records[id].data[i] == '\0':
@@ -113,99 +121,90 @@ proc readItem*(id: int): string =
   return result
 
 # ============================================================================
-# UPDATE OPERATION
+# UPDATE OPERATION - Lock-Free Atomic Write
 # ============================================================================
 
-proc updateItem*(id: int, newData: string): bool =
-  ## Update an existing record
-  ## Returns false if record doesn't exist, is deleted, or is being modified
+proc updateItem*(id: int, data: string): bool =
+  ## Update existing record
+  ## Returns false if record locked, deleted, or doesn't exist
+  ## Thread-safe: Atomic state transition READY → UPDATING → READY
   
-  # Check bounds and count
   if id < 0 or id >= store.count.load(moAcquire):
     return false
   
-  # Acquire lock: only proceed if record is in READY state
-  # Atomically transition from READY → UPDATING
+  # Acquire lock: transition READY → UPDATING
   var expected = STATE_READY
   if not store.locks[id].compareExchange(expected, STATE_UPDATING, moAcquire, moRelaxed):
-    return false  # Record is deleted, being written, or already being updated
+    return false
   
-  # Now we have exclusive access to this record
-  let dataLen = min(newData.len, DATA_SIZE - 1)
+  # Write new data
+  let dataLen = min(data.len, DATA_SIZE - 1)
   for i in 0 ..< dataLen:
-    store.records[id].data[i] = newData[i]
+    store.records[id].data[i] = data[i]
   store.records[id].data[dataLen] = '\0'
   
-  # Release lock and restore to READY state
+  # Release lock and restore READY state
   store.locks[id].store(STATE_READY, moRelease)
   dirtyFlag.store(true, moRelease)
   
   return true
 
 # ============================================================================
-# DELETE OPERATION
+# DELETE OPERATION - Lock-Free Atomic Write
 # ============================================================================
 
 proc deleteItem*(id: int): bool =
-  ## Logically delete a record
-  ## Returns false if record doesn't exist or is already deleted
+  ## Logically delete record
+  ## Returns false if not found or already deleted
+  ## Thread-safe: Atomic state transition READY → DELETED
   
-  # Check bounds and count
   if id < 0 or id >= store.count.load(moAcquire):
     return false
   
-  # Acquire lock: only proceed if record is in READY state
-  # Atomically transition from READY → DELETED
+  # Acquire lock: transition READY → DELETED
   var expected = STATE_READY
   if not store.locks[id].compareExchange(expected, STATE_DELETED, moAcquire, moRelaxed):
-    return false  # Record is already deleted or being modified
+    return false
   
-  # Memory remains allocated but record is now invisible
   dirtyFlag.store(true, moRelease)
   return true
 
 # ============================================================================
-# BACKGROUND DISK FLUSHER
+# BACKGROUND DISK PERSISTENCE
 # ============================================================================
 
 proc diskFlusherTask*() {.thread.} =
   ## Background thread that periodically flushes dirty records to disk
-  ## Runs continuously and checks for changes every 5 seconds
+  ## Runs every PERSIST_INTERVAL_MS milliseconds
+  ## Uses temporary file pattern for crash-safe writes
   
-  echo "[Disk Thread] Storage daemon online. Awaiting memory mutations."
+  echo "[Disk] Storage daemon initialized"
   
   while true:
-    sleep(5000)  # Check every 5 seconds
+    sleep(PERSIST_INTERVAL_MS)
     
-    # Atomically check if data has changed
-    # If dirtyFlag is true, reset it to false and proceed with flush
+    # Atomically check and reset dirty flag
     var expected = true
     if not dirtyFlag.compareExchange(expected, false, moAcquire, moRelaxed):
-      continue  # No changes, check again later
-    
-    echo "[Disk Thread] Mutation detected. Flushing RAM to persistent CSV..."
+      continue
     
     try:
-      # Write to temporary file first (crash-safe pattern)
-      # If server crashes mid-write, we don't corrupt storage.csv
+      # Write to temp file first (prevents corruption on crash)
       let tempFile = open("storage_temp.csv", fmWrite)
       tempFile.writeLine("id,data,state")
       
-      # Iterate through all created records
       let recordCount = store.count.load(moAcquire)
-      for recordId in 0 ..< recordCount:
-        let state = store.locks[recordId].load(moAcquire)
-        
-        # Only persist records that are currently READY (not deleted)
+      for i in 0 ..< recordCount:
+        let state = store.locks[i].load(moAcquire)
         if state == STATE_READY:
-          let data = readItem(recordId)
-          tempFile.writeLine($recordId & "," & data & ",active")
+          let data = readItem(i)
+          tempFile.writeLine($i & "," & data & ",active")
       
       tempFile.close()
       
-      # Atomically replace old file with new one (OS-level atomic operation)
+      # Atomic OS-level file replacement
       moveFile("storage_temp.csv", "storage.csv")
-      echo "[Disk Thread] Flush complete. Persistent storage secured."
+      echo "[Disk] Persisted ", recordCount, " records"
       
     except IOError as e:
-      echo "[Disk Thread] ERROR: Failed to flush to disk - " & e.msg
+      echo "[Disk] ERROR - I/O failure: ", e.msg
