@@ -4,161 +4,136 @@
 
 import std/[json, strutils]
 import mummy, mummy/routers
-import helpers  # Import lock-free CRUD engine
+import helpers
 
 # ============================================================================
-# HTTP RESPONSE UTILITIES
+# UTILITIES - Response Construction & Request Parsing
 # ============================================================================
 
-proc createJsonResponse(status: int, body: JsonNode): tuple[headers: HttpHeaders, content: string] =
-  ## Helper to create consistent JSON responses
+proc createResponse(statusCode: int, body: JsonNode): tuple[headers: HttpHeaders, content: string] =
+  ## Build HTTP response with JSON body
   var headers: HttpHeaders
   headers["Content-Type"] = "application/json"
   return (headers, $body)
 
+proc createErrorResponse(statusCode: int, errorMsg: string): tuple[headers: HttpHeaders, content: string] =
+  ## Build standardized error response
+  return createResponse(statusCode, %*{"error": errorMsg})
+
+proc extractRecordId(uri: string): int =
+  ## Extract numeric ID from URI path /items/{id}
+  ## Returns -1 if ID is invalid
+  let pathSegments = uri.split('/')
+  if pathSegments.len < 3:
+    return -1
+  try:
+    return parseInt(pathSegments[2])
+  except:
+    return -1
+
 # ============================================================================
-# POST /items - CREATE OPERATION
+# HTTP HANDLERS - CREATE, READ, UPDATE, DELETE
 # ============================================================================
 
-proc postCreate(request: Request) =
-  ## Create a new record
-  ## Request body: {"data": "your string"}
-  ## Response: {"status": "created", "id": <id>}
+proc handlePostCreate(request: Request) =
+  ## POST /items - Create new record
+  ## Request body: {"data": "string content"}
+  ## Response: 201 {"status": "created", "id": <id>}
   
-  # Parse incoming JSON
+  # Parse JSON payload
   let payload = try:
     parseJson(request.body)
   except:
-    let (headers, content) = createJsonResponse(400, %*{"error": "Invalid JSON"})
+    let (headers, content) = createErrorResponse(400, "Invalid JSON in request body")
     request.respond(400, headers, content)
     return
   
-  # Extract data field
+  # Validate required field
   if not payload.hasKey("data"):
-    let (headers, content) = createJsonResponse(400, %*{"error": "Missing 'data' field"})
+    let (headers, content) = createErrorResponse(400, "Missing required field: 'data'")
     request.respond(400, headers, content)
     return
   
-  let dataStr = payload["data"].getStr()
+  # Attempt record creation
+  let dataString = payload["data"].getStr()
+  let recordId = createItem(dataString)
   
-  # Attempt to create record
-  let newId = createItem(dataStr)
-  
-  if newId == -1:
-    # Store is at maximum capacity
-    let (headers, content) = createJsonResponse(503, %*{"error": "Database full (max 10,000 records)"})
+  if recordId == -1:
+    let (headers, content) = createErrorResponse(503, "Database capacity exceeded (10,000 record limit)")
     request.respond(503, headers, content)
   else:
-    # Successfully created
-    let (headers, content) = createJsonResponse(201, %*{"status": "created", "id": newId})
+    let (headers, content) = createResponse(201, %*{"status": "created", "id": recordId})
     request.respond(201, headers, content)
 
-# ============================================================================
-# GET /items/{id} - READ OPERATION
-# ============================================================================
-
-proc getRead(request: Request) =
-  ## Retrieve a record by ID
-  ## URL: /items/{id}
-  ## Response: {"id": <id>, "data": "<content>"}
+proc handleGetRead(request: Request) =
+  ## GET /items/{id} - Retrieve record by ID
+  ## URL format: /items/{id}
+  ## Response: 200 {"id": <id>, "data": "<content>"}
   
-  # Extract ID from URL path
-  let pathParts = request.uri.split('/')
-  if pathParts.len < 3:
-    let (headers, content) = createJsonResponse(400, %*{"error": "Invalid URL format. Use /items/{id}"})
-    request.respond(400, headers, content)
-    return
-  
-  let recordId = try:
-    parseInt(pathParts[2])
-  except:
-    -1
-  
+  # Extract and validate ID from URL
+  let recordId = extractRecordId(request.uri)
   if recordId < 0:
-    let (headers, content) = createJsonResponse(400, %*{"error": "ID must be a non-negative integer"})
+    let (headers, content) = createErrorResponse(400, "Invalid record ID format (must be non-negative integer)")
     request.respond(400, headers, content)
     return
   
-  # Read from store
-  let dataStr = readItem(recordId)
-  
-  if dataStr == "":
-    # Record doesn't exist, is being modified, or is deleted
-    let (headers, content) = createJsonResponse(404, %*{"error": "Record not found (may be deleted or locked)"})
+  # Attempt record retrieval
+  let dataString = readItem(recordId)
+  if dataString == "":
+    let (headers, content) = createErrorResponse(404, "Record not found (may be deleted or currently locked)")
     request.respond(404, headers, content)
   else:
-    let (headers, content) = createJsonResponse(200, %*{"id": recordId, "data": dataStr})
+    let (headers, content) = createResponse(200, %*{"id": recordId, "data": dataString})
     request.respond(200, headers, content)
 
-# ============================================================================
-# PUT /items/{id} - UPDATE OPERATION
-# ============================================================================
-
-proc putUpdate(request: Request) =
-  ## Update an existing record
-  ## URL: /items/{id}
+proc handlePutUpdate(request: Request) =
+  ## PUT /items/{id} - Update existing record
+  ## URL format: /items/{id}
   ## Request body: {"data": "new content"}
-  ## Response: {"status": "updated"}
+  ## Response: 200 {"status": "updated"}
   
-  # Extract ID from URL path
-  let pathParts = request.uri.split('/')
-  let recordId = try:
-    parseInt(pathParts[2])
-  except:
-    -1
-  
+  # Extract and validate ID
+  let recordId = extractRecordId(request.uri)
   if recordId < 0:
-    let (headers, content) = createJsonResponse(400, %*{"error": "ID must be a non-negative integer"})
+    let (headers, content) = createErrorResponse(400, "Invalid record ID format (must be non-negative integer)")
     request.respond(400, headers, content)
     return
   
-  # Parse incoming JSON
+  # Parse JSON payload
   let payload = try:
     parseJson(request.body)
   except:
-    let (headers, content) = createJsonResponse(400, %*{"error": "Invalid JSON"})
+    let (headers, content) = createErrorResponse(400, "Invalid JSON in request body")
     request.respond(400, headers, content)
     return
   
-  let dataStr = payload.getOrDefault("data").getStr()
-  
-  # Attempt update
-  if updateItem(recordId, dataStr):
-    let (headers, content) = createJsonResponse(200, %*{"status": "updated"})
+  # Attempt record update
+  let dataString = payload.getOrDefault("data").getStr()
+  if updateItem(recordId, dataString):
+    let (headers, content) = createResponse(200, %*{"status": "updated"})
     request.respond(200, headers, content)
   else:
-    # Update failed (record locked, deleted, or doesn't exist)
-    let (headers, content) = createJsonResponse(409, %*{"error": "Update failed - record may be locked or deleted"})
+    let (headers, content) = createErrorResponse(409, "Update failed - record is locked, deleted, or does not exist")
     request.respond(409, headers, content)
 
-# ============================================================================
-# DELETE /items/{id} - DELETE OPERATION
-# ============================================================================
-
-proc delDelete(request: Request) =
-  ## Logically delete a record
-  ## URL: /items/{id}
-  ## Response: {"status": "deleted"}
+proc handleDeleteDelete(request: Request) =
+  ## DELETE /items/{id} - Delete record by ID
+  ## URL format: /items/{id}
+  ## Response: 200 {"status": "deleted"}
   
-  # Extract ID from URL path
-  let pathParts = request.uri.split('/')
-  let recordId = try:
-    parseInt(pathParts[2])
-  except:
-    -1
-  
+  # Extract and validate ID
+  let recordId = extractRecordId(request.uri)
   if recordId < 0:
-    let (headers, content) = createJsonResponse(400, %*{"error": "ID must be a non-negative integer"})
+    let (headers, content) = createErrorResponse(400, "Invalid record ID format (must be non-negative integer)")
     request.respond(400, headers, content)
     return
   
-  # Attempt deletion
+  # Attempt record deletion
   if deleteItem(recordId):
-    let (headers, content) = createJsonResponse(200, %*{"status": "deleted"})
+    let (headers, content) = createResponse(200, %*{"status": "deleted"})
     request.respond(200, headers, content)
   else:
-    # Delete failed (record doesn't exist or already deleted)
-    let (headers, content) = createJsonResponse(404, %*{"error": "Record not found or already deleted"})
+    let (headers, content) = createErrorResponse(404, "Record not found (may already be deleted)")
     request.respond(404, headers, content)
 
 # ============================================================================
@@ -169,34 +144,40 @@ when isMainModule:
   echo "╔════════════════════════════════════════╗"
   echo "║   HTTP Nova - Lock-Free CRUD Server   ║"
   echo "╚════════════════════════════════════════╝"
+  echo ""
   
-  # Initialize the lock-free store
-  echo "[*] Initializing lock-free data engine..."
+  # Initialize lock-free data store
+  echo "[•] Initializing lock-free data engine..."
   initStore()
   
-  # Start background disk flusher thread
-  echo "[*] Spawning background disk I/O daemon..."
+  # Spawn background disk I/O thread for persistence
+  echo "[•] Spawning background disk I/O daemon..."
   var diskThread: Thread[void]
   createThread(diskThread, diskFlusherTask)
   
-  # Configure HTTP routes
-  echo "[*] Configuring HTTP routes..."
+  # Configure HTTP routing
+  echo "[•] Configuring HTTP routes..."
   var router: Router
-  router.post("/items", postCreate)          # POST /items → Create new record
-  router.get("/items/*", getRead)            # GET /items/{id} → Read record
-  router.put("/items/*", putUpdate)          # PUT /items/{id} → Update record
-  router.delete("/items/*", delDelete)       # DELETE /items/{id} → Delete record
+  router.post("/items", handlePostCreate)
+  router.get("/items/*", handleGetRead)
+  router.put("/items/*", handlePutUpdate)
+  router.delete("/items/*", handleDeleteDelete)
   
   # Start HTTP server
   let server = newServer(router)
-  echo "[*] Starting HTTP server on port 8080..."
-  echo "[✓] Worker pool engaged. Ready for requests."
+  echo "[✓] Server ready - listening on port 8080"
   echo ""
-  echo "API Endpoints:"
-  echo "  POST   /items              - Create new record"
-  echo "  GET    /items/{id}         - Read record"
-  echo "  PUT    /items/{id}         - Update record"
-  echo "  DELETE /items/{id}         - Delete record"
+  echo "Available Endpoints:"
+  echo "  POST   /items          Create new record"
+  echo "  GET    /items/{id}     Read record by ID"
+  echo "  PUT    /items/{id}     Update existing record"
+  echo "  DELETE /items/{id}     Delete record by ID"
+  echo ""
+  echo "Constraints:"
+  echo "  • Max 10,000 records per instance"
+  echo "  • Max 64 bytes per record"
+  echo "  • Lock-free atomic operations"
+  echo "  • Background CSV persistence"
   echo ""
   
   server.serve(Port(8080))
