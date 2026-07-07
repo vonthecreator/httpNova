@@ -131,6 +131,14 @@ Atomic File Replacement
 
 ## API Reference
 
+
+# loop the POST for benchmarking
+time (for i in {0..10000}
+do $(curl -d '{"id":1,"data":"----->> new Record"}' -H 'Content-Type: application/json' http://localhost:8080/items)
+done)
+
+
+
 ### POST /items - Create Record
 
 **Request:**

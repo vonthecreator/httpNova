@@ -148,7 +148,7 @@ proc benchmarkMemoryUsage*() =
 
 when isMainModule:
   echo "╔════════════════════════════════════════╗"
-  echo "║    HTTP Nova - Test Suite & Benchmarks  ║"
+  echo "║    HTTP Nova - Test Suite & Benchmarks ║"
   echo "╚════════════════════════════════════════╝"
   echo ""
   
@@ -169,5 +169,5 @@ when isMainModule:
   echo ""
   
   echo "╔════════════════════════════════════════╗"
-  echo "║    ✓ All Tests & Benchmarks Complete    ║"
+  echo "║    ✓ All Tests & Benchmarks Complete   ║"
   echo "╚════════════════════════════════════════╝"
