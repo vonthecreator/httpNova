@@ -25,6 +25,10 @@ var
   store: LockFreeStore
   dirtyFlag*: Atomic[bool]
 
+# Add this to repository.nim
+proc getCount*(): int = 
+  return store.count.load(moAcquire)
+
 proc initRepo*() =
   store.count.store(0, moRelaxed)
   for i in 0 ..< MAX_RECORDS:
